@@ -1,0 +1,36 @@
+# Python / virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Generated data & test vectors (Section 11 & 12)
+data/*
+!data/README.md
+!data/fetch_sentinel1.py
+vectors/
+
+# Vitis HLS / Vivado build artifacts
+hls/work/
+hls/**/proj*/
+hls/**/*.log
+hls/**/*.jou
+hls/**/*.str
+hls/.Xil/
+.hls.failed
+logs/
+*.log
+*.jou
+*.pb
+*.wdb
+.Xil/
+
+# LaTeX build artifacts
+docs/paper/*.aux
+docs/paper/*.bbl
+docs/paper/*.blg
+docs/paper/*.fdb_latexmk
+docs/paper/*.fls
+docs/paper/*.out
+docs/paper/*.synctex.gz
+docs/paper/*.toc

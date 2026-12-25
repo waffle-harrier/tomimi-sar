@@ -1,0 +1,6 @@
+# Pinned Python dependencies (verified in .venv on Python 3.12.10)
+numpy==2.5.5
+scipy==1.18.1
+pytest==9.2.0
+sentinel1decoder==2.1.0
+pandas==3.1.2

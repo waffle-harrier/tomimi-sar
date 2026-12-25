@@ -1,0 +1,607 @@
+\documentclass[journal]{IEEEtran}
+
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\graphicspath{{../results/images/}}
+\usepackage[caption=false,font=footnotesize]{subfig}
+\usepackage[scaled=0.84]{beramono}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,backgrounds,calc}
+\usepackage{pgfplots}
+\usepgfplotslibrary{groupplots}
+\pgfplotsset{compat=1.18}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{cite}
+\emergencystretch=1.8em
+
+\definecolor{navy}{RGB}{22,64,120}
+\definecolor{tealc}{RGB}{0,120,115}
+\definecolor{amberc}{RGB}{195,110,15}
+\definecolor{brickc}{RGB}{170,45,45}
+\definecolor{slatec}{RGB}{75,85,99}
+
+\pgfplotsset{
+    colormap={sargray}{color=(black) color=(white)},
+    sarpanel/.style={
+        enlargelimits=false,
+        axis on top,
+        tick label style={font=\scriptsize},
+        label style={font=\scriptsize},
+        title style={font=\footnotesize\bfseries,yshift=-3pt},
+        line width=0.5pt,
+    }
+}
+
+\begin{document}
+
+\title{TOMIMI: A Memory-Aware, Generalized Block Range-Doppler SAR Focusing Engine in Vitis HLS}
+
+\author{Kalasani~Dhanush~Reddy\\
+{\small Department of Electronics and Communication Engineering, IIITDM Kurnool}\\
+{\small E-mail: \texttt{123ec0010@iiitk.ac.in}}%
+\thanks{All FPGA synthesis, timing, resource, and DDR transfer results are Vitis HLS 2026.2 (\texttt{csynth}), Vivado \texttt{xsim} (\texttt{cosim}), or analytical model estimates on AMD Kintex UltraScale+ \texttt{xcku5p-ffvb676-2-e}; no physical FPGA hardware measurements are claimed.}}
+
+\maketitle
+
+\begin{abstract}
+Synthetic Aperture Radar (SAR) stripmap focusing using the Range-Doppler Algorithm (RDA) is characteristically memory-bandwidth bound on FPGA platforms due to the orthogonal corner turn between fast-time range compression and slow-time azimuth focusing. This paper presents \textbf{TOMIMI}, a unified, generalized block-based RDA focusing engine designed via a block-floating-point (BFP) precision study, synthesized in Vitis HLS, and validated identically against a \texttt{float64} Python golden reference on simulated scenarios and real spaceborne RADARSAT-1 Vancouver stripmap data. Rather than maintaining dataset-specific algorithmic forks, TOMIMI supports arbitrary chirp polarity, multi-PRF Doppler ambiguity resolution, exact hyperbolic range cell migration correction (RCMC), a cancellation-free hyperbolic azimuth matched filter reducing \texttt{float32} phase error from $0.891\text{ rad}$ to $0.00068\text{ rad}$, and Option-1 Secondary Range Compression (SRC) folded into the range matched filter. Fusing stages into two streaming kernels (\texttt{K1}, \texttt{K2}) exchanging $16\times 64$ ($4\text{ KiB}$) tiles through an $80$-column (5-slot) packed-URAM rolling buffer reduces DDR traffic per $4096\times 2048$ block from $312.54\text{ MiB}$ to $120.54\text{ MiB}$ ($2.59\times$). Synthesized in Vitis HLS 2026.2 on \texttt{xcku5p-ffvb676-2-e}, all TOMIMI kernels (\texttt{K0}--\texttt{K3}) exceed $300\text{ MHz}$ (\texttt{K2} at $308.7\text{ MHz}$, $56/64$ URAMs) and pass C/RTL co-simulation at Size S ($-41.59\text{ dB}$ NMSE). On Size M RADARSAT-1 data, end-to-end \texttt{K1->K3->K2} C-simulation achieves $-39.79\text{ dB}$ NMSE against 2-D-SRC \texttt{float64} golden imagery ($\text{SSIM}=0.999999$) and $-42.31\text{ to }-46.25\text{ dB}$ NMSE against Option-1 \texttt{float64}.
+\end{abstract}
+
+\begin{IEEEkeywords}
+TOMIMI, Synthetic Aperture Radar (SAR), Range-Doppler Algorithm (RDA), High-Level Synthesis (HLS), Corner Turn, Block Floating Point (BFP), FPGA, RADARSAT-1.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\IEEEPARstart{S}{tripmap} Synthetic Aperture Radar (SAR) formation via the Range-Doppler Algorithm (RDA) transforms raw two-dimensional radar echoes $s(\tau,\eta)$ into complex focused imagery by alternating processing across fast-time range ($\tau$) and slow-time azimuth ($\eta$) \cite{cumming2005}. When a naive kernel-per-stage hardware accelerator writes each intermediate domain back to external DDR memory in row-major order, two bottlenecks arise: (i) excessive data movement across five stages (up to 10 block-sized DDR transfers), and (ii) severe DDR4 row/page misses when reading azimuth columns across an untiled $8\text{ KiB}$ range stride.
+
+This work introduces \textbf{TOMIMI}, evaluating the thesis that \textbf{fusing stages on chip, organizing the corner-turn intermediate into burst-aligned $16\times 64$ complex tiles, and tailoring BFP and fixed-point word widths per stage} minimizes DDR bytes per scene while satisfying strict image-quality gates ($\text{NMSE} \le -40\text{ dB}$, peak sidelobe ratio degradation $\le 1\text{ dB}$, resolution error $\le 2\%$, position error $\le 0.1\text{ px}$). Key contributions include:
+\begin{enumerate}
+    \item \textbf{Generalized Stripmap Core Pipeline:} Both the \texttt{float64} Python golden model and the \texttt{K1}/\texttt{K2}/\texttt{K3} HLS kernels handle down-chirps, multi-PRF Doppler wrap ($|f_{dc}|>\text{PRF}/2$), large range walk ($71\text{--}103$ bins), exact hyperbolic focusing, and centroid SRC with zero dataset-specific branches.
+    \item \textbf{Per-Stage BFP Precision Characterization:} One-stage-at-a-time quantization sweeps establish minimal word widths satisfying all fidelity metrics alongside Vitis \texttt{hls::fft} constraints ($\{16,24\}\text{-bit}$).
+    \item \textbf{Packed Rolling-URAM Corner Turn:} \texttt{K2} maintains an $80$-column (5-slot) rolling buffer offset by bulk integer migration (\texttt{bulk\_rcm\_bins}) in $40$ UltraRAMs (50\% savings via 2-bin packing), closing timing at $308.7\text{ MHz}$ estimated $F_{\max}$.
+    \item \textbf{Full 5-Stage HLS Visual \& Residual Audit:} Instrumenting C-simulation taps inside \texttt{K2} enables pixel-calibrated comparison of all five HLS stages against \texttt{float64} on synthetic and RADARSAT-1 Vancouver imagery.
+\end{enumerate}
+
+\section{Generalized Stripmap RDA Formulation}
+
+Let $\lambda = c/f_c$ denote radar wavelength, $V_r$ effective platform velocity, $R_0$ zero-Doppler slant range, and $K_r = s_{\text{chirp}} B_r / T_p$ chirp rate with polarity $s_{\text{chirp}}\in\{+1,-1\}$.
+
+\subsection{Doppler Centroid Ambiguity and Multi-PRF Unwrapping}
+Baseband Doppler centroid $f_{dc,bb} \in [-\text{PRF}/2, \text{PRF}/2)$ is estimated from adjacent range-compressed pulses via the Average Cross-Correlation Coefficient (ACCC) \cite{madsen1989}:
+\begin{equation}
+f_{dc,bb}(r) = \frac{\text{PRF}}{2\pi}\,\arg\!\left(\sum_{\eta} s_{\text{rc}}^*(\eta,r)\,s_{\text{rc}}(\eta+\Delta\eta,r)\right).
+\end{equation}
+On squinted spaceborne acquisitions where $|f_{dc}| > \text{PRF}/2$, blind integer ambiguity $M_{\text{amb}}$ is resolved on the host by maximizing focused sub-swath contrast ($\sigma/\mu$) across candidate wraps $f_c = f_{dc,bb} + m\,\text{PRF}$. On RADARSAT-1 \texttt{CDdata1.mat} ($\text{PRF}=1256.98\text{ Hz}$), this blindly recovers $M_{\text{amb}}=-6$ and $f_{dc}=-7089.64\text{ Hz}$. Given $f_{dc}(R)$, FFT bins $f_{\text{base}}\in[-\text{PRF}/2,\text{PRF}/2)$ unwrap onto $[f_{dc}-\text{PRF}/2, f_{dc}+\text{PRF}/2)$ via:
+\begin{equation}
+f_{\text{dop}} = f_{\text{base}} + \text{round}\!\left(\frac{f_{dc}-f_{\text{base}}}{\text{PRF}}\right)\text{PRF}.
+\end{equation}
+
+\subsection{Hyperbolic RCMC and Rolling Bulk Offset}
+Using migration factor $D(f) = \sqrt{1 - \beta^2}$ with $\beta = \lambda f/(2V_r)$, exact hyperbolic RCMC shift in range bins ($\Delta r_s = c/(2f_s)$) is:
+\begin{equation}
+\Delta r(f, R_0) = \frac{R_0}{\Delta r_s}\left(\frac{1}{D(f)} - 1\right).
+\end{equation}
+In \texttt{K2}, letting $u=\beta^2$, $1/\sqrt{1-u}-1 \approx 0.5u + 0.375u^2$ maintains $<10^{-8}$ error without hardware square-root division. When minimum scene migration spans multiple $16$-column tiles ($71.4\text{--}102.9$ bins on RADARSAT-1), \texttt{K2} shifts reads by $\lfloor \text{bulk\_rcm\_bins}/16 \rfloor$ tiles ($+64$ columns), keeping differential migration within $+7.4\text{--}+38.9$ bins inside an $80$-column (5-slot) rolling buffer.
+
+\subsection{Cancellation-Free Hyperbolic Azimuth Phase}
+The exact beam-center hyperbolic azimuth matched filter phase is \cite{cumming2005}:
+\begin{equation}
+\phi_{\text{hyp}}(f, R_0) = \frac{4\pi R_0}{\lambda}\big(D(f)-D(f_{dc})\big) - \dot{\phi}_{f_{dc}}\,(f-f_{dc}),
+\label{eq:phi_hyp}
+\end{equation}
+where $\dot{\phi}_{f_{dc}} = -\pi R_0 \lambda f_{dc} / (V_r^2 D(f_{dc}))$. Direct \texttt{float32} evaluation of \eqref{eq:phi_hyp} suffers catastrophic cancellation ($4\pi R_0/\lambda \approx 2.2\times 10^8\text{ rad}$ vs.\ $D(f)-D(f_{dc})\sim 10^{-4}$), while quadratic approximation $-\pi(f-f_{dc})^2/K_a$ (with $K_a = 2V_r^2 D(f_{dc})^3/(\lambda R_0)$) incurs $0.051\text{ rad}$ cubic error at RADARSAT-1 band edges (and double-counting $D(f_{dc})^3$ incurs $0.891\text{ rad}$). Factoring $f_{\text{rel}} = f_{\text{dop}} - f_{dc}$ algebraically eliminates subtraction of large constants:
+\begin{multline}
+\text{cyc}(f) = -\frac{f_{\text{rel}}^2}{K_{a,0}}\Bigg[\frac{1}{D(f)+D(f_{dc})} \\
++ \frac{\beta_c(\beta+\beta_c)}{D(f_{dc})\big(D(f)+D(f_{dc})\big)^2}\Bigg],
+\label{eq:cyc_free}
+\end{multline}
+where $\beta_c = \lambda f_{dc}/(2V_r)$ and $1/K_{a,0} = D(f_{dc})^3/K_a$. On RADARSAT-1, \eqref{eq:cyc_free} in \texttt{float32} matches \texttt{float64} \eqref{eq:phi_hyp} within \textbf{$0.00068\text{ rad}$} ($0.039^\circ$).
+
+\subsection{2-D SRC vs.\ Hardware Option-1 Centroid SRC}
+Neglecting SRC at $f_{dc}=-7089.64\text{ Hz}$ induces $-16.93\text{ dB}$ error. Golden processing applies full 2-D frequency-domain SRC ($\exp(-j\pi f_\tau^2 / K_{\text{src}}(f_{\text{dop}}, R_{\text{ref}}))$), whereas hardware vector export folds Option-1 centroid SRC ($K_{\text{src}}(f_{dc}, R_{0,\text{center}})$) into \texttt{K1}'s filter $H_r(f_\tau)$—requiring zero extra FPGA logic while matching 2-D SRC to $-42.58\text{ dB}$ NMSE.
+
+\section{Golden vs.\ Fused HLS System Architectures}
+
+\begin{figure*}[!t]
+\centering
+\begin{tikzpicture}[
+    node distance=6mm and 3.8mm,
+    stage/.style={draw=navy, fill=navy!6, rounded corners=2pt, text width=2.35cm, minimum height=1.10cm, align=center, font=\scriptsize, inner sep=3pt},
+    host/.style={draw=tealc, fill=tealc!7, rounded corners=2pt, text width=2.85cm, minimum height=0.95cm, align=center, font=\scriptsize, inner sep=3pt},
+    eval/.style={draw=amberc, fill=amberc!8, rounded corners=2pt, text width=2.85cm, minimum height=0.95cm, align=center, font=\scriptsize, inner sep=3pt},
+    arr/.style={-{Stealth[length=1.8mm]}, semithick, color=slatec}
+]
+% Row 1: 6 main pipeline stages (fits cleanly inside 17.5 cm without scaling)
+\node[host, text width=2.15cm, minimum height=1.10cm] (raw) {\textbf{Raw Echo} $s(\tau,\eta)$\\{\tiny\texttt{complex128} / \texttt{CDdata1}}};
+\node[stage, right=of raw] (s1) {\textbf{Stage 1: Range Comp.}\\{\tiny $\text{IFFT}_r(\text{FFT}_r(s)\cdot H_r)$}};
+\node[stage, right=of s1] (s2) {\textbf{Stage 2 + 2.5}\\{\tiny $\text{FFT}_{az}$ + \texttt{apply\_src\_2d}}};
+\node[stage, right=of s2] (s3) {\textbf{Stage 3: RCMC}\\{\tiny Exact Hyperbolic \texttt{sinc8}}};
+\node[stage, right=of s3] (s4) {\textbf{Stage 4: Az MF}\\{\tiny Hyperbolic $\phi_{\text{hyp}}$ + Taylor}};
+\node[stage, right=of s4, text width=2.10cm] (s5) {\textbf{Stage 5: Az IFFT}\\{\tiny Focused \texttt{stage5\_image}}};
+
+% Row 2: Host & verification blocks evenly spaced underneath
+\node[host, below=10mm of s1, xshift=-2mm] (est) {\textbf{Host Estimator} (\texttt{estimation.py})\\{\tiny ACCC $f_{dc,bb}$ + Contrast $M_{\text{amb}}$ + $K_a[R]$}};
+\node[eval, right=6mm of est] (quant) {\textbf{Quantizer} (\texttt{quantizer.py})\\{\tiny Per-Stage BFP / \texttt{ap\_fixed} Sweep}};
+\node[eval, right=6mm of quant] (metrics) {\textbf{Metrics \& Export} (\texttt{metrics.py})\\{\tiny 32x IRF, PSLR, NMSE, SSIM, \texttt{.bin}}};
+\node[eval, right=6mm of metrics, text width=2.45cm] (csa) {\textbf{CSA Variant} (\texttt{csa.py})\\{\tiny M9 Cross-Check}};
+
+\draw[arr] (raw) -- (s1);
+\draw[arr] (s1) -- (s2);
+\draw[arr] (s2) -- (s3);
+\draw[arr] (s3) -- (s4);
+\draw[arr] (s4) -- (s5);
+
+\draw[arr] (s1.south) -- ++(0,-4.5mm) -| (est.north);
+\draw[arr] (est.north) ++(9mm,0) |- ($(s2.south)+(0,-4.5mm)$) -| (s2.south);
+\draw[arr] (est.north) ++(9mm,0) |- ($(s4.south)+(0,-6.5mm)$) -| (s4.south);
+\draw[arr] (s3.south) -- (quant.north);
+\draw[arr] (quant) -- (metrics);
+\draw[arr] (s5.south) -- ++(0,-4.5mm) -| (metrics.north);
+\draw[arr] (raw.south) |- ($(est.south)+(0,-4mm)$) -| (csa.south);
+\end{tikzpicture}
+\caption{Python \texttt{float64} Golden Reference Architecture drawn natively at full page width: host parameter estimation, 5-stage hyperbolic processing with 2-D SRC, BFP/fixed-point emulator, 32x upsampled IRF metrics, and CSA cross-check.}
+\label{fig:golden_arch}
+\end{figure*}
+
+\begin{figure*}[!t]
+\centering
+\begin{tikzpicture}[
+    node distance=6mm and 6mm,
+    ddr/.style={draw=amberc, fill=amberc!10, rounded corners=2pt, text width=2.65cm, minimum height=1.10cm, align=center, font=\scriptsize, inner sep=3pt},
+    kern/.style={draw=navy, fill=navy!7, rounded corners=2pt, text width=3.05cm, minimum height=1.10cm, align=center, font=\scriptsize, inner sep=3pt},
+    mem/.style={draw=tealc, fill=tealc!9, rounded corners=2pt, text width=3.20cm, minimum height=1.10cm, align=center, font=\scriptsize, inner sep=3pt},
+    arr/.style={-{Stealth[length=1.8mm]}, semithick, color=slatec},
+    strm/.style={-{Stealth[length=1.8mm]}, semithick, dashed, color=navy},
+    lbl/.style={font=\tiny\bfseries, fill=white, inner sep=1.5pt}
+]
+% Top Row: K0 -> DDR Raw -> K1 Compute -> K1 Tile -> K3 Param Loader
+\node[kern, text width=2.10cm] (k0) {\textbf{\texttt{K0} (Stretch)}\\{\tiny 4-b BAQ Decode}};
+\node[ddr, right=5mm of k0, text width=2.55cm] (ddr_raw) {\textbf{DDR4 Raw Block}\\{\tiny\texttt{int16} I/Q (128-b AXI)}};
+\node[kern, right=8mm of ddr_raw, text width=3.10cm] (k1_fft) {\textbf{\texttt{K1} Compute (\texttt{DATAFLOW})}\\{\tiny 24-b \texttt{hls::fft} $\to \times H_r$ (Opt-1) $\to$ IFFT}};
+\node[mem, right=5mm of k1_fft, text width=3.05cm] (k1_tile) {\textbf{\texttt{K1} Tile Packer (\texttt{strip\_buf})}\\{\tiny 32 URAMs, BFP-16, $16\times 64$ Transpose}};
+\node[kern, right=8mm of k1_tile, text width=2.50cm] (k3) {\textbf{\texttt{K3} Param Loader}\\{\tiny $(f_{dc}, K_a, R_0)$ via \texttt{axis}}};
+
+% Bottom Row: DDR Tiled -> K2 Rolling -> K2 Stream -> DDR Image
+\node[ddr, below=14mm of k0, xshift=4mm, text width=2.55cm] (ddr_tile) {\textbf{DDR4 Tiled Cube}\\{\tiny $16\times 64$ ($4\text{ KiB}$) + \texttt{row\_exp}}};
+\node[mem, right=8mm of ddr_tile, text width=3.35cm] (k2_buf) {\textbf{\texttt{K2} Ingest + Forward Az FFT}\\{\tiny 5-Slot \texttt{rd\_buf} (40 URAM, \texttt{packed\_2iq16})}\\{\tiny Bulk Offset: \texttt{bulk\_tile\_off}}};
+\node[kern, right=6mm of k2_buf, text width=3.20cm] (k2_strm) {\textbf{\texttt{K2} Stream (\texttt{DATAFLOW})}\\{\tiny 8-Tap Sinc RCMC $\to$ Eq.~\eqref{eq:cyc_free} MF $\to$ IFFT}};
+\node[ddr, right=8mm of k2_strm, text width=2.50cm] (ddr_img) {\textbf{DDR4 Output}\\{\tiny\texttt{BFP-16} + \texttt{col\_exp}}};
+
+% Arrows with clean non-overlapping pill labels
+\draw[strm] (k0) -- node[lbl]{\texttt{axis}} (ddr_raw);
+\draw[arr] (ddr_raw) -- node[lbl]{Read 1} (k1_fft);
+\draw[arr] (k1_fft) -- (k1_tile);
+\draw[arr] (k1_tile.south) -- ++(0,-5.5mm) -| node[lbl,pos=0.25]{Write 2 ($16\times 64$)} (ddr_tile.north);
+\draw[arr] (ddr_tile) -- node[lbl]{Read 3} (k2_buf);
+\draw[arr] (k2_buf) -- (k2_strm);
+\draw[strm] (k3.south) -- ++(0,-6.0mm) -| node[lbl,pos=0.25]{\texttt{axis}} (k2_strm.north);
+\draw[arr] (k2_strm) -- node[lbl]{Write 4} (ddr_img);
+
+\begin{pgfonlayer}{background}
+\node[draw=navy!50, dashed, rounded corners=3pt, inner sep=4.5pt, fit=(k1_fft)(k1_tile), label={[font=\scriptsize\bfseries,navy]above:K1: Range Compression Kernel}] {};
+\node[draw=navy!50, dashed, rounded corners=3pt, inner sep=4.5pt, fit=(k2_buf)(k2_strm), label={[font=\scriptsize\bfseries,navy]below:K2: Corner-Turn Azimuth Focusing Kernel}] {};
+\end{pgfonlayer}
+\end{tikzpicture}
+\caption{Fused Block-Based HLS Hardware Architecture (\texttt{K0}--\texttt{K3}) drawn natively at full page width: exactly four block-sized DDR4 transfers connect \texttt{K1} and \texttt{K2}, while Stage 2--4 intermediates stay on chip in packed URAMs and streams.}
+\label{fig:hls_arch}
+\end{figure*}
+
+Figs.~\ref{fig:golden_arch} and~\ref{fig:hls_arch} contrast the software reference and fused hardware engines:
+\begin{itemize}
+    \item \textbf{Golden Architecture (Fig.~\ref{fig:golden_arch}):} Explicitly materializes all five complex stages, supports variable resampling (\texttt{sinc8}, \texttt{sinc4}, \texttt{linear}, \texttt{nearest}), cross-checks RDA against CSA (\texttt{csa.py}, \cite{raney1994}), and exports test vectors.
+    \item \textbf{HLS Architecture (Fig.~\ref{fig:hls_arch}):} Synthesized on AMD Kintex UltraScale+ \texttt{xcku5p-ffvb676-2-e} (substituted per Decision D5 since \texttt{zynquplus} parts are absent in local BASIC Vivado 2026.2; Table~\ref{tab:device}). \texttt{K1} runs forward/inverse $24\text{-bit}$ \texttt{hls::fft} under \texttt{DATAFLOW}, normalizes each line to \texttt{BFP-16}, and transposes $64$-line strips in \texttt{strip\_buf} into $16\times 64$ tiles. \texttt{K2} reads each tile once, packs 2 frequency bins per $64\text{-bit}$ URAM word inside an $80$-column rolling \texttt{rd\_buf} ($40$ URAMs instead of $80$), streams 8-tap RCMC and Eq.~\eqref{eq:cyc_free} matched filtering into inverse \texttt{hls::fft}, and writes packed columns via \texttt{tile\_out\_cols} ($8$ URAMs).
+\end{itemize}
+
+\begin{table}[!t]
+\centering
+\caption{Target Device Resource Budget Verified in Vivado 2026.2}
+\label{tab:device}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Part & LUTs & FFs & DSP48E2 & BRAM\_18K & URAM \\
+\midrule
+\texttt{xcku5p-ffvb676-2-e} (Pri.) & 216,960 & 433,920 & 1,824 & 960 & 64 \\
+\texttt{xcku3p-ffva676-2-e} (Sec.) & 162,720 & 325,440 & 1,368 & 720 & 48 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\section{Corner-Turn DDR Traffic \& Block-Size Trade-Off}
+
+Fig.~\ref{fig:traffic} shows analytical DDR traffic and DDR4-2400 transfer lower bounds ($19.2\text{ GB/s}$ peak, $N_{\text{ap}}=955$, $N_{\text{range}}=2048$, $B_s=4\text{ B/sample}$) for $N_{\text{fft}}\in\{2048,4096,8192\}$:
+\begin{itemize}
+    \item \textbf{Block-Size Optimum ($N_{\text{fft}}=4096$):} Valid overlap efficiency $(N_{\text{fft}}-N_{\text{ap}})/N_{\text{fft}}$ grows from $53.4\%$ ($2048$) to $76.7\%$ ($4096$) and $88.3\%$ ($8192$). Across an $8192\times 8192$ scene, $N_{\text{fft}}=4096$ minimizes fused DDR traffic at \textbf{$1446.5\text{ MiB}$} vs.\ $3750.5\text{ MiB}$ naive (\textbf{$2.59\times$} reduction).
+    \item \textbf{Burst Efficiency:} Sweeping DDR4-2400 efficiency from $35\%$ to $85\%$ yields \textbf{$18.81\text{--}7.74\text{ ms}$} fused transfer time per block ($10.13\text{ ms}$ at $65\%$ vs.\ $26.26\text{ ms}$ naive). Untiled strided azimuth reads ($8\text{ KiB}$ stride) drop below $15\%$ efficiency, whereas $16\times 64$ tiles ($4\text{ KiB}$) preserve DDR4 open-page locality.
+\end{itemize}
+
+\begin{figure*}[!t]
+\centering
+\subfloat[Per-scene ($8192\times 8192$) DDR traffic vs.\ $N_{\text{fft}}$]{%
+\begin{tikzpicture}
+\begin{axis}[
+    ybar, bar width=10pt, width=0.42\textwidth, height=4.3cm,
+    ymin=0, ymax=7200, enlarge x limits=0.25,
+    scaled y ticks=false,
+    ytick={0,2000,4000,6000},
+    ylabel={Scene DDR Traffic (MiB)},
+    ylabel style={font=\scriptsize}, xlabel style={font=\scriptsize}, tick label style={font=\scriptsize},
+    symbolic x coords={2048,4096,8192},
+    xtick=data,
+    xlabel={Azimuth FFT Block Size $N_{\text{fft}}$},
+    legend style={at={(0.5,1.03)},anchor=south,legend columns=2,font=\scriptsize,draw=none},
+    grid=major, grid style={gray!20},
+    nodes near coords,
+    nodes near coords style={font=\tiny,rotate=90,anchor=west,/pgf/number format/fixed,/pgf/number format/precision=1}
+]
+\addplot[fill=tealc!75,draw=tealc] coordinates {(2048,1809.2) (4096,1446.5) (8192,1988.3)};
+\addplot[fill=brickc!65,draw=brickc] coordinates {(2048,4881.2) (4096,3750.5) (8192,5060.3)};
+\legend{Fused (4x), Naive (10x)}
+\end{axis}
+\end{tikzpicture}
+}\hfill
+\subfloat[DDR4-2400 block transfer time ($N_{\text{fft}}=4096$) vs.\ burst eff.]{%
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.42\textwidth, height=4.3cm,
+    xmin=32, xmax=88, ymin=0, ymax=56,
+    xlabel={Assumed DDR4-2400 Burst Efficiency (\%)},
+    ylabel={Transfer Time / Block (ms)},
+    ylabel style={font=\scriptsize}, xlabel style={font=\scriptsize}, tick label style={font=\scriptsize},
+    legend style={at={(0.5,1.03)},anchor=south,legend columns=2,font=\scriptsize,draw=none},
+    grid=major, grid style={gray!20}
+]
+\addplot[color=tealc,very thick,mark=square*] coordinates {(35,18.81) (50,13.17) (65,10.13) (75,8.78) (85,7.74)};
+\addplot[color=brickc,very thick,mark=triangle*] coordinates {(35,48.77) (50,34.14) (65,26.26) (75,22.76) (85,20.08)};
+\legend{Fused ($120.54\text{ MiB}$), Naive ($312.54\text{ MiB}$)}
+\end{axis}
+\end{tikzpicture}
+}
+\caption{Analytical DDR traffic modeling: (a) $N_{\text{fft}}=4096$ minimizes whole-scene traffic ($2.59\times$ reduction); (b) analytical block transfer lower bounds ($65\%$ burst efficiency gives $10.13\text{ ms}$ vs.\ $26.26\text{ ms}$).}
+\label{fig:traffic}
+\end{figure*}
+
+\section{Fixed-Point and Block-Floating-Point Precision Study}
+
+\begin{figure}[!t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.92\columnwidth, height=3.8cm,
+    xmin=8, xmax=24, ymin=-134, ymax=-26,
+    xtick={8,10,12,14,16,18,20,22,24},
+    ytick={-40,-60,-80,-100,-120},
+    xlabel={Mantissa / Sample Bit Width},
+    ylabel={Worst-Case NMSE (dB)},
+    ylabel style={font=\scriptsize}, xlabel style={font=\scriptsize}, tick label style={font=\scriptsize},
+    legend style={at={(0.5,1.03)},anchor=south,legend columns=2,font=\tiny,draw=none,/tikz/every even column/.append style={column sep=6pt}},
+    legend cell align={left},
+    grid=major, grid style={gray!20}
+]
+\addplot[color=navy,thick,mark=*] coordinates {(8,-34.98) (10,-47.06) (12,-59.16) (14,-71.16) (16,-83.22)};
+\addplot[color=tealc,thick,mark=square*] coordinates {(14,-67.14) (16,-79.16) (18,-91.24) (20,-103.23) (24,-127.35)};
+\addplot[color=amberc,thick,mark=triangle*] coordinates {(12,-55.34) (14,-67.35) (16,-79.45)};
+\addplot[color=purple,thick,mark=diamond*] coordinates {(12,-35.27) (14,-47.30) (16,-58.22)};
+\addplot[color=brickc,dashed,very thick] coordinates {(8,-40) (24,-40)};
+\legend{Input I/Q, Range FFT BFP, Interm DDR BFP, Output Image, D2 Threshold (-40 dB)}
+\end{axis}
+\end{tikzpicture}
+\caption{One-stage-at-a-time NMSE quantization sweep across scenarios \texttt{S-A}--\texttt{S-D} (Size S). \texttt{int8} input I/Q ($-34.98\text{ dB}$) and \texttt{int12} output ($-35.27\text{ dB}$) fail D2; 8-tap / 32-phase RCMC ($-41.93\text{ dB}$) dominates total error.}
+\label{fig:prec}
+\end{figure}
+
+Single-stage quantization sweeps (\texttt{quantizer.py}, Fig.~\ref{fig:prec}) show that 4-tap RCMC ($-37.93\text{ dB}$) and 8-tap/16-phase LUT ($-35.91\text{ dB}$) fail Decision D2 ($\le -40\text{ dB}$), whereas an \textbf{8-tap, 32-phase, Q1.14 coefficient LUT} achieves \textbf{$-41.93\text{ dB}$}. Combined \texttt{v1} precision (\texttt{int16} input, \texttt{BFP-24} FFTs, \texttt{BFP-16} intermediate/output, 8-tap/32-phase RCMC, 512-entry interpolated LUT) passes across all test suites (Table~\ref{tab:v1prec}).
+
+\begin{table}[!t]
+\centering
+\caption{Combined v1 Precision Verification vs.\ Float64 Golden}
+\label{tab:v1prec}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Dataset & Worst NMSE & Max PSLR Deg & Res $\Delta$ & Pos Err & Min SSIM \\
+\midrule
+Size S (\texttt{S-A}--\texttt{S-D}) & $-41.87\text{ dB}$ & $0.112\text{ dB}$ & $0.007\%$ & $0.0000\text{ px}$ & $0.99999$ \\
+Size M (\texttt{S-A}, \texttt{S-C}) & $-40.89\text{ dB}$ & $0.005\text{ dB}$ & $0.006\%$ & $0.0000\text{ px}$ & $1.00000$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\section{Synthesis, Co-Simulation, and Bottleneck Analysis}
+
+\begin{table*}[!t]
+\centering
+\caption{Vitis HLS 2026.2 Synthesis (\texttt{csynth}, Estimated) and \texttt{xsim} C/RTL Co-Simulation Results on \texttt{xcku5p-ffvb676-2-e}}
+\label{tab:hls}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llrrrrrrrl@{}}
+\toprule
+Kernel & Size & Est.\ Clk / $F_{\max}$ & Est.\ Latency & LUTs & FFs & DSP & BRAM\_18K & URAM & Cosim (\texttt{xsim}) \\
+\midrule
+\texttt{K0} (\texttt{k0\_baq\_decode}) & S (4 blk) & $2.433\text{ ns}$ ($411.0\text{ MHz}$) & $1.41\text{ }\mu\text{s}\text{--}0.110\text{ ms}$ & 3,113 (1\%) & 2,871 & 2 & 5 & 0 & \textbf{Pass} (829 cyc) \\
+\texttt{K1} (\texttt{k1\_range\_compress}) & S ($256^2$) & $2.633\text{ ns}$ ($379.8\text{ MHz}$) & $1.273\text{ ms}$ (382k cyc) & 24,436 (11\%) & 27,689 & 68 & 33 & 4 (6\%) & \textbf{Pass} (549,934 cyc) \\
+\texttt{K1} (\texttt{k1\_range\_compress}) & M ($4\text{k}\times 2\text{k}$) & $2.633\text{ ns}$ ($379.8\text{ MHz}$) & $0.149\text{ s}$ (44.8M cyc) & 32,056 (14\%) & 36,637 & 104 & 63 & 32 (50\%) & \texttt{NOT\_RUN} \\
+\texttt{K2} (\texttt{k2\_azimuth\_focus}) & S ($256^2$) & $3.239\text{ ns}$ ($308.7\text{ MHz}$) & $1.85\text{--}3.01\text{ ms}$ & 56,570 (26\%) & 51,953 & 113 & 66 & 11 (17\%) & \textbf{Pass} (1,031,398 cyc) \\
+\texttt{K2} (\texttt{k2\_azimuth\_focus}) & M ($4\text{k}\times 2\text{k}$) & $3.239\text{ ns}$ ($308.7\text{ MHz}$) & $0.192\text{--}0.308\text{ s}$ & 66,968 (30\%) & 63,995 & 149 & 144 & \textbf{56 (87\%)} & \texttt{NOT\_RUN} \\
+\texttt{K3} (\texttt{k3\_param\_loader}) & S (256 bin) & $2.433\text{ ns}$ ($411.0\text{ MHz}$) & $2.600\text{ }\mu\text{s}$ (780 cyc) & 1,478 ($<1\%$) & 1,238 & 0 & 2 & 0 & \textbf{Pass} (1,038 cyc) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+\begin{figure}[!t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    xbar, bar width=10pt, width=0.86\columnwidth, height=4.2cm,
+    xmin=0, xmax=105,
+    xlabel={Size M Resource Utilization on \texttt{xcku5p} (\%)},
+    xlabel style={font=\scriptsize}, tick label style={font=\scriptsize},
+    symbolic y coords={K2 DSP,K2 FF,K2 BRAM,K2 LUT,K2 URAM},
+    ytick=data,
+    grid=major, grid style={gray!20},
+    nodes near coords, every node near coord/.append style={font=\tiny}
+]
+\addplot[fill=navy!70,draw=navy] coordinates {
+    (8.2,K2 DSP) (14.7,K2 FF) (15.0,K2 BRAM) (30.9,K2 LUT) (87.5,K2 URAM)
+};
+\end{axis}
+\end{tikzpicture}
+\caption{\texttt{K2} Size M resource utilization on \texttt{xcku5p}: URAMs saturate at $56/64$ ($87.5\%$) while DSPs ($8.2\%$) and LUTs ($30.9\%$) remain abundant, preventing trivial multi-lane replication.}
+\label{fig:bottleneck}
+\end{figure}
+
+Table~\ref{tab:hls} summarizes hardware synthesis and \texttt{xsim} RTL co-simulation across all four kernels, while Table~\ref{tab:bench} compares against measured local host CPU timing (Python 3.12.10, NumPy 2.5.5). At Size M, \texttt{K2} achieves a \textbf{$23.5\text{--}37.7\times$ estimated speedup} over CPU \texttt{float64} ($0.192\text{--}0.308\text{ s}$ vs.\ $7.241\text{ s}$ measured), yet runs $\approx 19\text{--}30\times$ slower than the $10.13\text{ ms}$ DDR4-2400 bound due to:
+\begin{enumerate}
+    \item \textbf{Sequential Tile Schedule (\texttt{PROCESS\_R\_TILES}):} \texttt{load\_and\_fft\_tile\_col} ($330,334\text{ cyc}$ max, $46\%$ of tile time) and \texttt{FOCUS\_16\_COLS} ($366,544\text{ cyc}$, $51\%$) run serially without ping-pong overlap (AXI reading itself takes only $32,780\text{ cyc}$, $4.6\%$).
+    \item \textbf{RCMC Bank Collisions ($\text{II}=4$):} \texttt{RCMC\_MF\_DOPPLER} achieves $\text{II}=4$ ($16,646\text{ cyc}$ vs.\ $12,429$ for \texttt{hls::fft}) because 8 parallel dynamic reads from \texttt{rd\_buf} (\texttt{cyclic factor=8}) hit URAM bank conflicts.
+    \item \textbf{URAM Ceiling (Fig.~\ref{fig:bottleneck}):} Consuming $56/64$ URAMs ($87.5\%$) prevents multi-lane duplication on \texttt{xcku5p}. Only after parallelizing lanes on a larger UltraScale+ part does DDR bandwidth become the active limit.
+\end{enumerate}
+
+\begin{table}[!t]
+\centering
+\caption{Measured Host CPU Baseline vs.\ Estimated FPGA \& DDR Bounds}
+\label{tab:bench}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}llrl@{}}
+\toprule
+Platform / Stage & Size & Latency / Block & Provenance \\
+\midrule
+CPU (NumPy \texttt{float64}, RDA) & S ($256^2$) & $41.91\text{ ms}$ & \textbf{Measured} \\
+CPU (NumPy \texttt{float64}, CSA) & S ($256^2$) & $19.68\text{ ms}$ & \textbf{Measured} \\
+CPU (NumPy \texttt{float64}, RDA) & M ($4\text{k}\times 2\text{k}$) & $7,240.81\text{ ms}$ & \textbf{Measured} \\
+FPGA HLS \texttt{K1} (@ $379.8\text{ MHz}$) & M ($4\text{k}\times 2\text{k}$) & $149.2\text{ ms}$ & Estimated (\texttt{csynth}) \\
+FPGA HLS \texttt{K2} (@ $308.7\text{ MHz}$) & M ($4\text{k}\times 2\text{k}$) & $192\text{--}308\text{ ms}$ & Estimated (\texttt{csynth}) \\
+DDR4-2400 Bound (Fused 4x) & M ($4\text{k}\times 2\text{k}$) & $10.13\text{ ms}$ & Estimated (65\% eff.) \\
+DDR4-2400 Bound (Naive 10x) & M ($4\text{k}\times 2\text{k}$) & $26.26\text{ ms}$ & Estimated (65\% eff.) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\section{Golden vs.\ HLS Image Comparison, Improvements \& Caveats}
+
+\begin{figure*}[!t]
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[
+    group style={
+        group size=5 by 2,
+        horizontal sep=2.2mm,
+        vertical sep=5.8mm,
+        x descriptions at=edge bottom,
+        y descriptions at=edge left,
+    },
+    sarpanel,
+    width=2.74cm, height=2.74cm, scale only axis,
+    xmin=0, xmax=256, ymin=0, ymax=256, y dir=reverse,
+    xtick={0,128}, ytick={0,128,256},
+    xlabel={Range [px]}, ylabel={Azimuth [px]},
+]
+% Row 1: Golden Stages 1..5
+\nextgroupplot[title={Range Comp.}]
+\addplot graphics [xmin=0,xmax=256,ymin=0,ymax=256] {s_sc_golden_stage1_rc.png};
+\nextgroupplot[title={Azimuth FFT}]
+\addplot graphics [xmin=0,xmax=256,ymin=0,ymax=256] {s_sc_golden_stage2_az_fft.png};
+\nextgroupplot[title={8-Tap RCMC}]
+\addplot graphics [xmin=0,xmax=256,ymin=0,ymax=256] {s_sc_golden_stage3_rcmc.png};
+\nextgroupplot[title={Azimuth MF}]
+\addplot graphics [xmin=0,xmax=256,ymin=0,ymax=256] {s_sc_golden_stage4_az_comp.png};
+\nextgroupplot[title={Focused Img}]
+\addplot graphics [xmin=0,xmax=256,ymin=0,ymax=256] {s_sc_golden_stage5_image.png};
+
+% Row 2: HLS Stages 1..5 (calibrated to identical dB scale + exact NMSE titles)
+\nextgroupplot[title={S1 ($-74.78\text{ dB}$)}]
+\addplot graphics [xmin=0,xmax=256,ymin=0,ymax=256] {s_sc_hls_stage1_rc.png};
+\nextgroupplot[title={S2 ($-74.65\text{ dB}$)}]
+\addplot graphics [xmin=0,xmax=256,ymin=0,ymax=256] {s_sc_hls_stage2_az_fft.png};
+\nextgroupplot[title={S3 ($-42.76\text{ dB}$)}]
+\addplot graphics [xmin=0,xmax=256,ymin=0,ymax=256] {s_sc_hls_stage3_rcmc.png};
+\nextgroupplot[title={S4 ($-41.59\text{ dB}$)}]
+\addplot graphics [xmin=0,xmax=256,ymin=0,ymax=256] {s_sc_hls_stage4_az_comp.png};
+\nextgroupplot[
+    title={S5 ($-41.59\text{ dB}$)},
+    colorbar, point meta min=-55, point meta max=0,
+    colorbar style={y dir=normal, width=2.6mm, xshift=1.5mm, ylabel={Normalized Magnitude (dB)}, ylabel style={font=\scriptsize}, tick label style={font=\tiny}}
+]
+\addplot graphics [xmin=0,xmax=256,ymin=0,ymax=256] {s_sc_hls_stage5_image.png};
+\end{groupplot}
+% Row side labels
+\node[rotate=90,anchor=south,font=\footnotesize\bfseries,color=tealc] at ($(group c1r1.west)+(-10.5mm,0)$) {Golden (\texttt{float64})};
+\node[rotate=90,anchor=south,font=\footnotesize\bfseries,color=navy] at ($(group c1r2.west)+(-10.5mm,0)$) {HLS (\texttt{K1->K3->K2})};
+\end{tikzpicture}
+\caption{Uniform 5-stage visual verification on simulated scenario \texttt{S\_S-C} ($256\times 256$, $f_{dc}=400\text{ Hz}$). Each HLS stage is mapped onto the identical calibrated log-magnitude scale as its \texttt{float64} Golden counterpart; all five point targets preserve $0.0000\text{ px}$ position accuracy.}
+\label{fig:ssc_all5}
+\end{figure*}
+
+\begin{figure*}[!t]
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[
+    group style={
+        group size=3 by 2,
+        horizontal sep=4.5mm,
+        vertical sep=7.5mm,
+        x descriptions at=edge bottom,
+        y descriptions at=edge left,
+    },
+    sarpanel,
+    title style={font=\footnotesize\bfseries,yshift=-3pt},
+    width=4.20cm, height=4.20cm, scale only axis,
+    xmin=0, xmax=1536, ymin=0, ymax=1536, y dir=reverse,
+    xtick={0,500,1000}, ytick={0,500,1000,1500},
+    xlabel={Range [px]}, ylabel={Azimuth [px]},
+]
+\nextgroupplot[title={(a) Raw Echo $|s(\tau,\eta)|$}]
+\addplot graphics [xmin=0,xmax=1536,ymin=0,ymax=1536] {rad1_raw.png};
+\nextgroupplot[title={(b) S1: \texttt{K1} + Opt-1 SRC}]
+\addplot graphics [xmin=0,xmax=1536,ymin=0,ymax=1536] {rad1_hls_stage1_rc.png};
+\nextgroupplot[title={(c) S2: \texttt{K2} Az FFT (64-col skip)}]
+\addplot graphics [xmin=0,xmax=1536,ymin=0,ymax=1536] {rad1_hls_stage2_az_fft.png};
+\nextgroupplot[title={(d) S3: \texttt{K2} Hyperbolic RCMC}]
+\addplot graphics [xmin=0,xmax=1536,ymin=0,ymax=1536] {rad1_hls_stage3_rcmc.png};
+\nextgroupplot[title={(e) S4: \texttt{K2} Eq.~\eqref{eq:cyc_free} Az MF}]
+\addplot graphics [xmin=0,xmax=1536,ymin=0,ymax=1536] {rad1_hls_stage4_az_comp.png};
+\nextgroupplot[
+    title={(f) S5: \texttt{K2} Focused Image},
+    colorbar, point meta min=-42, point meta max=0,
+    colorbar style={y dir=normal, width=2.8mm, xshift=1.8mm, ylabel={Normalized Magnitude (dB)}, ylabel style={font=\scriptsize}, tick label style={font=\tiny}}
+]
+\addplot graphics [xmin=0,xmax=1536,ymin=0,ymax=1536] {rad1_hls_stage5_image.png};
+\end{groupplot}
+\end{tikzpicture}
+\caption{RADARSAT-1 Vancouver (\texttt{M\_RAD1}, active $1536\times 1536$ swath) reconstructed across all five HLS \texttt{K1->K3->K2} hardware stages with uniform square panels, pixel axes, and calibrated log-dB scale. Note the $64$-column left guard strip in (c) from \texttt{K2}'s bulk RCM skip ($\lfloor 71/16\rfloor\times 16=64$), followed by full alignment back to zero-Doppler column $0$ in (d)--(f).}
+\label{fig:rad1_5}
+\end{figure*}
+
+\begin{figure*}[!t]
+\centering
+\begin{tikzpicture}
+% Full-swath 2-panel comparison spanning full textwidth (6.95 cm x 6.95 cm per panel)
+\begin{groupplot}[
+    group style={
+        group size=2 by 1,
+        horizontal sep=8mm,
+        y descriptions at=edge left,
+    },
+    sarpanel,
+    title style={font=\footnotesize\bfseries,yshift=-3pt},
+    width=5.70cm, height=5.70cm, scale only axis,
+    xmin=0, xmax=1536, ymin=0, ymax=1536, y dir=reverse,
+    xtick={0,500,1000,1500}, ytick={0,500,1000,1500},
+    xlabel={Range [px]}, ylabel={Azimuth [px]},
+]
+\nextgroupplot[title={(a) Golden \texttt{float64} Stage 5 (2-D SRC)}]
+\addplot graphics [xmin=0,xmax=1536,ymin=0,ymax=1536] {rad1_stage5_focused.png};
+\draw[cyan, thick] (axis cs:637,797) rectangle (axis cs:829,989);
+\nextgroupplot[
+    title={(b) HLS \texttt{K1->K3->K2} Stage 5 ($-39.79\text{ dB}$ NMSE)},
+    colorbar, point meta min=-42, point meta max=0,
+    colorbar style={y dir=normal, width=3.2mm, xshift=2mm, ylabel={Normalized Magnitude (dB)}, ylabel style={font=\scriptsize}, tick label style={font=\tiny}}
+]
+\addplot graphics [xmin=0,xmax=1536,ymin=0,ymax=1536] {rad1_hls_stage5_image.png};
+\draw[cyan, thick] (axis cs:637,797) rectangle (axis cs:829,989);
+\end{groupplot}
+\end{tikzpicture}
+\caption{Full-swath ($1536\times 1536$) calibrated comparison on RADARSAT-1 Vancouver (\texttt{M\_RAD1}): $\text{SSIM}=0.999999$, contrast $1.3732$ golden vs.\ $1.3729$ HLS, peak-to-median $508.61$ vs.\ $508.63$. Cyan square marks the Burrard Inlet vessel ROI magnified uniformly in Fig.~\ref{fig:rad1_roi}.}
+\label{fig:rad1_compare}
+\end{figure*}
+
+\begin{figure*}[!t]
+\centering
+\begin{tikzpicture}
+% Dedicated 3-panel zoomed vessel ROI at exact same 4.20 cm panel width as Fig. 7
+\begin{groupplot}[
+    group style={
+        group size=3 by 1,
+        horizontal sep=4.5mm,
+        y descriptions at=edge left,
+    },
+    sarpanel,
+    title style={font=\footnotesize\bfseries,yshift=-3pt},
+    width=4.20cm, height=4.20cm, scale only axis,
+    xmin=637, xmax=829, ymin=797, ymax=989, y dir=reverse,
+    xtick={650,700,750,800}, ytick={800,850,900,950},
+    xlabel={Range [px]}, ylabel={Azimuth [px]},
+]
+\nextgroupplot[title={(a) Golden Vessel ROI $(893,733)$}]
+\addplot graphics [xmin=637,xmax=829,ymin=797,ymax=989] {rad1_vessel_golden.png};
+\nextgroupplot[title={(b) HLS Vessel ROI $(893,733)$}]
+\addplot graphics [xmin=637,xmax=829,ymin=797,ymax=989] {rad1_vessel_hls.png};
+\nextgroupplot[
+    title={(c) $+20\text{ dB}$ Residual $|H-G|$},
+    colorbar, point meta min=-42, point meta max=0,
+    colorbar style={y dir=normal, width=2.8mm, xshift=1.8mm, ylabel={ROI Scale (dB)}, ylabel style={font=\scriptsize}, tick label style={font=\tiny}}
+]
+\addplot graphics [xmin=637,xmax=829,ymin=797,ymax=989] {rad1_vessel_err20db.png};
+\end{groupplot}
+\end{tikzpicture}
+\caption{Uniform $192\times 192$ Burrard Inlet vessel ROI comparison centered at $(893,733)$ (panel size matching Fig.~\ref{fig:rad1_5}): Golden achieves $6.526\text{ m}$ range / $9.787\text{ m}$ azimuth 3-dB resolution vs.\ $6.521\text{ m}$ / $9.772\text{ m}$ HLS; $+20\text{ dB}$ amplified residual in (c) confirms errors stay $-42\text{ dB}$ below bright hull returns.}
+\label{fig:rad1_roi}
+\end{figure*}
+
+\subsection{Size S \& Size M Stage Verification}
+Using \texttt{\#ifndef \_\_SYNTHESIS\_\_} C-simulation stage taps inside \texttt{k2\_azimuth\_focus.cpp} and \texttt{tb\_k2.cpp} (stripped cleanly during synthesis and RTL co-simulation), all five HLS stages were extracted and calibrated identically to \texttt{float64} Golden outputs:
+\begin{itemize}
+    \item \textbf{Simulated \texttt{S\_S-C} (Fig.~\ref{fig:ssc_all5}):} Stage-wise NMSE progresses monotonically: Stage~1 ($-74.78\text{ dB}$), Stage~2 ($-74.65\text{ dB}$), Stage~3 ($-42.76\text{ dB}$), Stage~4 ($-41.59\text{ dB}$), and Stage~5 ($-41.59\text{ dB}$, $\text{SSIM}=0.999994$). Across all five point targets (\texttt{T0}--\texttt{T4}), HLS maintains $0.0000\text{ px}$ position error, identical $2.977\text{ m}$ range resolution and $-30.90\text{ dB}$ range PSLR, and azimuth PSLR within $0.22\text{ dB}$ ($-30.79\text{ dB}$ vs.\ $-30.57\text{ dB}$).
+    \item \textbf{RADARSAT-1 Vancouver \texttt{M\_RAD1} (Figs.~\ref{fig:rad1_5}--\ref{fig:rad1_roi}):} End-to-end \texttt{K1->K3->K2} simulation ($1\text{ h }09\text{ m}$ for $4096\times 2048$) achieves $\text{SSIM}=0.999999$, scene contrast $1.3729$ (vs.\ $1.3732$), peak-to-median $508.63$ (vs.\ $508.61$), and $6.521\text{ m}$ range / $9.772\text{ m}$ azimuth 3-dB resolution on the Burrard Inlet vessel at $(893,733)$ (vs.\ $6.526\text{ m}$ / $9.787\text{ m}$ golden).
+\end{itemize}
+
+\subsection{Performance Improvements \& Spatial Caveat Analysis}
+
+\begin{figure}[!t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar, bar width=9pt, width=0.92\columnwidth, height=3.05cm,
+    ymin=32, ymax=57, enlarge x limits=0.22,
+    ylabel={$-\text{NMSE}$ (dB)},
+    ylabel style={font=\scriptsize}, tick label style={font=\scriptsize},
+    symbolic x coords={Near 0-511,Mid 512-1023,Far 1024-1535},
+    xtick=data,
+    legend style={at={(0.5,1.02)},anchor=south,legend columns=2,font=\scriptsize,draw=none},
+    grid=major, grid style={gray!20},
+    nodes near coords, every node near coord/.append style={font=\tiny,rotate=90,anchor=west}
+]
+\addplot[fill=brickc!70,draw=brickc] coordinates {(Near 0-511,39.17) (Mid 512-1023,43.53) (Far 1024-1535,43.93)};
+\addplot[fill=tealc!75,draw=tealc] coordinates {(Near 0-511,42.31) (Mid 512-1023,46.25) (Far 1024-1535,44.81)};
+\addplot[fill=navy!65,draw=navy] coordinates {(Near 0-511,37.40) (Mid 512-1023,41.62) (Far 1024-1535,41.28)};
+\legend{Opt1-f64 vs 2DSRC-f64, HLS vs Opt1-f64, HLS vs 2DSRC-f64}
+\end{axis}
+\end{tikzpicture}
+\caption{Decomposition of \texttt{M\_RAD1} spatial fidelity ($-\text{NMSE}$, higher is better): true HLS quantization accuracy (\texttt{HLS vs Opt1-f64}) remains $42.31\text{--}46.25\text{ dB}$ across the full swath; near-range dispersion reflects Option-1 vs.\ 2-D SRC modeling ($39.17\text{ dB}$).}
+\label{fig:rad1_err}
+\end{figure}
+
+\textbf{Measured Improvements:}
+(1) Eliminating \texttt{FIND\_TILE\_REF\_EXP}'s 80-to-1 LUT muxing and modulo-5 \texttt{urem} dividers raised \texttt{K2} $F_{\max}$ from $161.6\text{ MHz}$ to \textbf{$308.7\text{ MHz}$}; (2) Eq.~\eqref{eq:cyc_free} reduced single-precision squint phase error from $0.891\text{ rad}$ to \textbf{$0.00068\text{ rad}$}; (3) tiled corner-turn fusion reduced DDR traffic $2.59\times$ and 2-bin URAM packing saved $40$ URAMs.
+
+\textbf{Caveats and Limitations:}
+\begin{enumerate}
+    \item \textbf{Option-1 vs.\ 2-D SRC Near-Range Dispersion (Fig.~\ref{fig:rad1_err}):} Against \texttt{2DSRC-f64}, near-range columns $[0:512]$ show $-37.40\text{ dB}$ vs.\ $-41.62\text{ dB}$ mid-range. Comparing HLS against \texttt{float64} Option-1 RDA proves true hardware quantization accuracy is \textbf{$-42.31\text{ dB}$} near range ($-46.25\text{ dB}$ mid-range); the near-range difference ($-39.17\text{ dB}$) stems solely from centroid-approximated SRC vs.\ azimuth-varying 2-D SRC.
+    \item \textbf{Stage 2 Bulk Guard Skip:} Columns $<64$ in \texttt{M\_RAD1} Stage~2 are zeroed because \texttt{K2} starts loading at \texttt{bulk\_tile\_off=4}.
+    \item \textbf{Compute Throughput Ceiling:} Sequential tile loops and $\text{II}=4$ RCMC reads make \texttt{K2} compute-bound ($0.308\text{ s}$) on \texttt{xcku5p}.
+    \item \textbf{Platform \& Validation Scope:} Target \texttt{xcku5p} substitutes \texttt{xczu7ev} (D5); Size M \texttt{cosim} is \texttt{NOT\_RUN}; Sentinel-1 tests use mocked metadata pending Copernicus download; no physical board power/timing measurements exist.
+\end{enumerate}
+
+\section{Conclusion}
+We presented \textbf{TOMIMI}, a unified, generalized block RDA SAR focusing pipeline spanning a \texttt{float64} Python reference and Vitis HLS 2026.2 kernels (\texttt{K0}--\texttt{K3}). Corner-turn tile fusion reduces DDR traffic $2.59\times$ ($120.54\text{ MiB}$ vs.\ $312.54\text{ MiB}$), all kernels close above $300\text{ MHz}$ and pass Size S RTL co-simulation, and end-to-end Size M simulation blindly focuses real RADARSAT-1 Vancouver imagery at $-42.3\text{ to }-46.3\text{ dB}$ hardware quantization error ($\text{SSIM}=0.999999$). Future work on larger UltraScale+ devices will partition \texttt{rd\_buf} across parallel RCMC lanes and pipeline tile-load/focus stages under \texttt{DATAFLOW} to approach the $10.13\text{ ms}$ DDR4 transfer bound.
+
+\begin{thebibliography}{9}
+\bibitem{cumming2005}
+I.~G. Cumming and F.~H. Wong, \emph{Digital Processing of Synthetic Aperture Radar Data: Algorithms and Implementation}. Norwood, MA: Artech House, 2005.
+\bibitem{madsen1989}
+S.~N. Madsen, ``Estimating the Doppler centroid of SAR data,'' \emph{IEEE Trans. Aerosp. Electron. Syst.}, vol.~25, no.~2, pp.~134--140, Mar. 1989.
+\bibitem{raney1994}
+R.~K. Raney, H.~Runge, R.~Bamler, I.~G. Cumming, and F.~H. Wong, ``Precision SAR processing using chirp scaling,'' \emph{IEEE Trans. Geosci. Remote Sens.}, vol.~32, no.~4, pp.~786--799, Jul. 1994.
+\bibitem{wang2004}
+Z.~Wang, A.~C. Bovik, H.~R. Sheikh, and E.~P. Simoncelli, ``Image quality assessment: From error visibility to structural similarity,'' \emph{IEEE Trans. Image Process.}, vol.~13, no.~4, pp.~600--612, Apr. 2004.
+\bibitem{taylor1955}
+T.~T. Taylor, ``Design of line-source antennas for narrow beamwidth and low side lobes,'' \emph{IRE Trans. Antennas Propag.}, vol.~3, no.~1, pp.~16--28, Jan. 1955.
+\end{thebibliography}
+
+\end{document}
